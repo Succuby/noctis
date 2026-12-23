@@ -9,6 +9,9 @@ try {
         cargo test --workspace
         if ($LASTEXITCODE) { throw 'Tests failed' }
     }
+    # Without this, the programs carry the paths, and so the user name, of this PC.
+    $cargo = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $HOME ".cargo" }
+    $env:CARGO_ENCODED_RUSTFLAGS = @("--remap-path-prefix=$HOME=home", "--remap-path-prefix=$PSScriptRoot=noctis", "--remap-path-prefix=$cargo=cargo") -join [char]0x1f
     cargo build --release -p noctis
     if ($LASTEXITCODE) { throw 'Building the app failed' }
     $target = (cargo metadata --format-version 1 --no-deps | ConvertFrom-Json).target_directory
@@ -23,6 +26,7 @@ try {
     Get-ChildItem dist | Select-Object Name, @{ n = 'MB'; e = { [math]::Round($_.Length / 1MB, 1) } }
 }
 finally {
+    Remove-Item Env:CARGO_ENCODED_RUSTFLAGS -ErrorAction SilentlyContinue
     Remove-Item Env:NOCTIS_PAYLOAD -ErrorAction SilentlyContinue
     Pop-Location
 }

@@ -39,7 +39,8 @@ from scratch and contains none of Arke's code.
 
 ## Install
 
-Run `dist\noctis-setup.exe`. It installs for your account only and needs no
+Download `Noctis-Setup.exe` from the [latest release](https://github.com/Succuby/noctis/releases/latest)
+and run it. It installs for your account only and needs no
 administrator rights. Tick **Replace File Explorer as my default file manager**
 to have folders open in Noctis. You can change this later in Noctis settings.
 
@@ -48,7 +49,7 @@ The programs are not signed, so Windows SmartScreen may warn the first time.
 Without a window:
 
 ```powershell
-.\dist\noctis-setup.exe --quiet --default --win-e --desktop
+.\Noctis-Setup.exe --quiet --default --win-e --desktop
 ```
 
 Each option is optional. An update keeps what is on now. `--uninstall --quiet`
@@ -117,3 +118,4 @@ cargo test -p noctis quick::tests -- --ignored --test-threads=1
 ## License
 
 Copyright 2026 Succuby. Licensed under the [Apache License 2.0](LICENSE).
+The libraries inside the programs have their own licenses, in [THIRD-PARTY-NOTICES.txt](THIRD-PARTY-NOTICES.txt).
