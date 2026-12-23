@@ -49,6 +49,13 @@ pub fn pointer_and_keys(scale: f32) -> (eframe::egui::Pos2, eframe::egui::Modifi
     )
 }
 
+pub fn set_wallpaper(path: &Path) -> Result<(), String> {
+    let p = wide(path);
+    // SAFETY: the string outlives the call.
+    unsafe { SystemParametersInfoW(SPI_SETDESKWALLPAPER, 0, Some(p.as_ptr() as *mut _), SPIF_UPDATEINIFILE | SPIF_SENDCHANGE) }
+        .map_err(|e| message(&e))
+}
+
 /// Closes the handle when dropped.
 pub struct Owned(pub HANDLE);
 impl Drop for Owned {
@@ -341,6 +348,77 @@ pub fn style_title_bar(hwnd: HWND) {
     set(DWMWA_CAPTION_COLOR, rgb(noctis_shell::theme::BG));
     set(DWMWA_BORDER_COLOR, rgb(noctis_shell::theme::LINE));
     set(DWMWA_TEXT_COLOR, rgb(noctis_shell::theme::MUTED));
+}
+
+/// This account's number, as Windows writes it in paths and the registry.
+pub fn own_sid() -> Option<String> {
+    use windows::Win32::Security::{Authorization::ConvertSidToStringSidW, *};
+    use windows::Win32::System::Threading::*;
+    // SAFETY: the buffer is aligned and as long as stated; the text is freed after copying.
+    unsafe {
+        let mut t = HANDLE::default();
+        OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut t).ok()?;
+        let t = Owned(t);
+        let (mut buf, mut n) = ([0u64; 32], 0);
+        GetTokenInformation(t.0, TokenUser, Some(buf.as_mut_ptr().cast()), size_of_val(&buf) as u32, &mut n).ok()?;
+        let mut p = windows::core::PWSTR::null();
+        ConvertSidToStringSidW((*(buf.as_ptr() as *const TOKEN_USER)).User.Sid, &mut p).ok()?;
+        let s = p.to_string().ok();
+        let _ = LocalFree(Some(HLOCAL(p.0.cast())));
+        s
+    }
+}
+
+/// Switches on a right this program has but isn't using.
+pub fn enable_privilege(name: PCWSTR) {
+    use windows::Win32::Security::*;
+    use windows::Win32::System::Threading::*;
+    // SAFETY: the token is closed by `Owned`; the struct is fully set.
+    unsafe {
+        let mut t = HANDLE::default();
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, &mut t).is_err() {
+            return;
+        }
+        let t = Owned(t);
+        let mut p = TOKEN_PRIVILEGES { PrivilegeCount: 1, ..Default::default() };
+        p.Privileges[0].Attributes = SE_PRIVILEGE_ENABLED;
+        if LookupPrivilegeValueW(None, name, &mut p.Privileges[0].Luid).is_ok() {
+            let _ = AdjustTokenPrivileges(t.0, false, Some(&p), 0, None, None);
+        }
+    }
+}
+
+/// Starts a program without a window and waits for its exit code. `None`: the
+/// user said no to administrator rights.
+pub fn run_and_wait(verb: &str, file: impl AsRef<OsStr>, args: &str) -> Result<Option<u32>, String> {
+    use windows::Win32::System::Threading::*;
+    let (verb, file, args) = (wide(verb), wide(file), wide(args));
+    let mut info = SHELLEXECUTEINFOW {
+        cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
+        fMask: SEE_MASK_NOCLOSEPROCESS | SEE_MASK_FLAG_NO_UI | SEE_MASK_NOASYNC,
+        hwnd: main_hwnd(),
+        lpVerb: PCWSTR(verb.as_ptr()),
+        lpFile: PCWSTR(file.as_ptr()),
+        lpParameters: PCWSTR(args.as_ptr()),
+        nShow: SW_HIDE.0,
+        ..Default::default()
+    };
+    // SAFETY: every string outlives the call; the process handle is ours.
+    unsafe {
+        match ShellExecuteExW(&mut info) {
+            Ok(()) => {}
+            Err(e) if e.code() == ERROR_CANCELLED.to_hresult() => return Ok(None),
+            Err(e) => return Err(message(&e)),
+        }
+        if info.hProcess.is_invalid() {
+            return Err("Windows started nothing".into());
+        }
+        let p = Owned(info.hProcess);
+        WaitForSingleObject(p.0, INFINITE);
+        let mut code = 0;
+        GetExitCodeProcess(p.0, &mut code).map_err(|e| message(&e))?;
+        Ok(Some(code))
+    }
 }
 
 pub fn is_elevated() -> bool {

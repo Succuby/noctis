@@ -2,6 +2,7 @@
 
 mod app;
 mod archive;
+mod bin;
 mod control;
 mod fileops;
 mod folder;
@@ -30,6 +31,8 @@ fn main() {
             }
             return;
         }
+        // One change with administrator rights, asked for by the Control Panel.
+        Some("--admin-do") => std::process::exit(control::admin::helper(args.get(1).map_or("", String::as_str))),
         Some("--hotkey") => return instance::run_hotkey_helper(),
         Some("--restore-explorer") => {
             if let Err(e) = integration::restore(&Default::default()) {
@@ -68,6 +71,7 @@ fn encode(t: &Target) -> String {
         Target::Home => "home".into(),
         Target::Tasks => "tasks".into(),
         Target::Control => "control".into(),
+        Target::Bin => "bin".into(),
         Target::Dir(p) => format!("dir {}", p.display()),
         Target::Select(p) => format!("select {}", p.display()),
     }
@@ -81,6 +85,7 @@ fn decode(s: &str) -> Option<Target> {
             "home" => Target::Home,
             "tasks" => Target::Tasks,
             "control" => Target::Control,
+            "bin" => Target::Bin,
             _ => return None,
         },
     })

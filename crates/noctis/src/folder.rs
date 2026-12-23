@@ -66,8 +66,13 @@ pub enum Act {
     Refresh,
     Run(Op),
     Tasks,
+    /// One page of the task manager.
+    TaskPage(crate::tasks::Page),
     Control,
+    Bin,
     Settings,
+    /// Use a picture as the desktop background.
+    Wallpaper(PathBuf),
     Search,
     /// Open its folder and select it.
     Reveal(PathBuf),
@@ -484,6 +489,7 @@ impl Pane {
             Target::Home => self.go(Loc::Home, s),
             Target::Tasks => acts.push(Act::Tasks),
             Target::Control => acts.push(Act::Control),
+            Target::Bin => acts.push(Act::Bin),
             Target::Explorer(x) => acts.push(Act::Explorer(x)),
             Target::Show => {}
         }
@@ -937,6 +943,9 @@ impl Pane {
                 if matches!(e.ext.as_str(), "exe" | "msi" | "bat" | "cmd" | "lnk") {
                     add(ui, '\u{E7EF}', "Run as administrator", "", Act::Admin(e.path.clone()));
                 }
+                if matches!(e.ext.as_str(), "jpg" | "jpeg" | "png" | "bmp" | "tif" | "tiff" | "gif") {
+                    add(ui, '\u{E771}', "Set as desktop background", "", Act::Wallpaper(e.path.clone()));
+                }
                 if e.ext == "zip" {
                     add(ui, '\u{E8B7}', "Extract to new folder", "", Act::Extract(e.path.clone()));
                 }
@@ -1204,7 +1213,7 @@ fn home(ui: &mut Ui, st: &Look, _icons: &mut Icons, acts: &mut Vec<Act>) {
                 let w = fit(ui, 220.0);
                 for (name, sub, ic, act) in [
                     ("Task Manager", "Processes, services, startup", '\u{E9D9}', Act::Tasks),
-                    ("Control Panel", "Sound, screen, apps, all settings", '\u{E9E9}', Act::Control),
+                    ("Control Panel", "Settings, apps and devices", '\u{E9E9}', Act::Control),
                     ("Search this PC", "Every fixed drive", '\u{E721}', Act::Search),
                     ("Noctis settings", "Default file manager, view", '\u{E713}', Act::Settings),
                 ] {

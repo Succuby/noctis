@@ -1,6 +1,8 @@
 //! The everyday Windows settings: reading them all, and changing one.
 
-use crate::win::{from_wide, message, wide};
+use super::wmi::{Arg, Wmi};
+use crate::win::{Owned, from_wide, message, wide};
+use std::collections::HashMap;
 use std::time::{Duration, Instant};
 use windows::Devices::Radios::{Radio, RadioAccessStatus, RadioKind, RadioState};
 use windows::Win32::Devices::FunctionDiscovery::PKEY_Device_FriendlyName;
@@ -12,12 +14,10 @@ use windows::Win32::System::Com::*;
 use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 use windows::Win32::System::Power::*;
 use windows::Win32::System::SystemServices::*;
-use windows::Win32::System::Variant::VARIANT;
-use windows::Win32::System::Wmi::*;
 use windows::Win32::UI::Accessibility::*;
 use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
-use windows::core::{BSTR, GUID, PCSTR, PCWSTR, s, w};
+use windows::core::{GUID, Interface, PCSTR, PCWSTR, s, w};
 use winreg::{RegKey, enums::HKEY_CURRENT_USER};
 
 type Res = Result<(), String>;
@@ -38,9 +38,13 @@ pub enum Toggle {
     MouseAccel,
     SwapButtons,
     StickyShortcut,
+    Notifications,
+    GameMode,
+    RecentFiles,
+    StorageSense,
 }
 use Toggle::*;
-pub const TOGGLES: [(Toggle, &str); 14] = [
+pub const TOGGLES: [(Toggle, &str); 18] = [
     (DarkApps, "Dark apps"),
     (DarkWindows, "Dark taskbar and Start"),
     (Transparency, "Transparency"),
@@ -55,6 +59,10 @@ pub const TOGGLES: [(Toggle, &str); 14] = [
     (MouseAccel, "Enhance pointer precision"),
     (SwapButtons, "Swap left and right buttons"),
     (StickyShortcut, "Sticky Keys when Shift is pressed 5 times"),
+    (Notifications, "Notifications"),
+    (GameMode, "Game Mode"),
+    (RecentFiles, "Recent files in Start and Explorer"),
+    (StorageSense, "Clean up temporary files by itself"),
 ];
 
 /// Key, value name, number for on, number for off, and on when nothing is set.
@@ -73,12 +81,25 @@ fn registry(t: Toggle) -> Option<(&'static str, &'static str, u32, u32, bool)> {
             "TaskbarEndTask", 1, 0, false,
         ),
         Clipboard => (r"Software\Microsoft\Clipboard", "EnableClipboardHistory", 1, 0, false),
+        Notifications => (r"Software\Microsoft\Windows\CurrentVersion\PushNotifications", "ToastEnabled", 1, 0, true),
+        GameMode => (r"Software\Microsoft\GameBar", "AutoGameModeEnabled", 1, 0, true),
+        RecentFiles => (BAR, "Start_TrackDocs", 1, 0, true),
+        StorageSense => (r"Software\Microsoft\Windows\CurrentVersion\StorageSense\Parameters\StoragePolicy", "01", 1, 0, false),
         _ => return None,
     })
 }
 
 #[derive(Clone, Debug, PartialEq, Default)]
 pub struct Sound {
+    pub id: String,
+    pub name: String,
+    pub level: f32,
+    pub muted: bool,
+}
+/// One program's own volume.
+#[derive(Clone, Debug, PartialEq)]
+pub struct AppSound {
+    pub pid: u32,
     pub name: String,
     pub level: f32,
     pub muted: bool,
@@ -109,6 +130,9 @@ pub struct Screen {
 pub struct State {
     /// Speakers, microphone.
     pub sound: [Option<Sound>; 2],
+    /// Everything that could be used instead: id and name.
+    pub devices: [Vec<(String, String)>; 2],
+    pub apps: Vec<AppSound>,
     pub brightness: Option<u8>,
     pub wireless: Vec<Wireless>,
     pub screens: Vec<Screen>,
@@ -140,6 +164,10 @@ pub enum Change {
     Read,
     Volume(usize, f32),
     Mute(usize, bool),
+    /// Speakers or microphone to use, by id.
+    Device(String),
+    AppVolume(u32, f32),
+    AppMute(u32, bool),
     Brightness(u8),
     Wireless(Wireless),
     Try(String, Mode),
@@ -164,6 +192,7 @@ impl Change {
             Change::WheelLines(_) => 4,
             Change::KeyDelay(_) => 5,
             Change::KeySpeed(_) => 6,
+            Change::AppVolume(pid, _) => 100 + *pid as usize,
             _ => return None,
         })
     }
@@ -182,7 +211,9 @@ pub struct Worker {
     /// The screen, the mode it is trying, and when it goes back.
     trial: Option<(String, Mode, Instant)>,
     radios_allowed: Option<bool>,
-    wmi: Option<IWbemServices>,
+    wmi: Option<Wmi>,
+    /// Names of programs that make sound, by process.
+    names: HashMap<u32, String>,
 }
 
 impl Worker {
@@ -194,6 +225,8 @@ impl Worker {
         let on_ac = battery().is_none_or(|b| b.1);
         let mut s = State {
             sound: [sound(0).ok(), sound(1).ok()],
+            devices: [devices(0).unwrap_or_default(), devices(1).unwrap_or_default()],
+            apps: self.apps().unwrap_or_default(),
             brightness: self.brightness(),
             wireless: self.radios().iter().filter_map(|r| wireless(r).ok()).collect(),
             screens: screens(),
@@ -228,6 +261,9 @@ impl Worker {
             Change::Mute(i, on) => {
                 endpoint(i).and_then(|e| unsafe { e.1.SetMute(on, std::ptr::null()) }).map_err(|e| message(&e))
             }
+            Change::Device(id) => use_device(&id).map_err(|e| message(&e)),
+            Change::AppVolume(pid, v) => app_sounds(|p, s| if p == pid { unsafe { s.SetMasterVolume(v.clamp(0.0, 1.0), std::ptr::null()) } } else { Ok(()) }).map_err(|e| message(&e)),
+            Change::AppMute(pid, on) => app_sounds(|p, s| if p == pid { unsafe { s.SetMute(on, std::ptr::null()) } } else { Ok(()) }).map_err(|e| message(&e)),
             Change::Brightness(v) => self.set_brightness(v).map_err(|e| message(&e)),
             Change::Wireless(want) => {
                 let all = self.radios();
@@ -296,67 +332,128 @@ fn sound(i: usize) -> windows::core::Result<Sound> {
     let (d, v) = endpoint(i)?;
     // SAFETY: as above.
     unsafe {
-        let name = d.OpenPropertyStore(STGM_READ)?.GetValue(&PKEY_Device_FriendlyName)?;
-        Ok(Sound { name: name.to_string(), level: v.GetMasterVolumeLevelScalar()?, muted: v.GetMute()?.as_bool() })
+        let (id, name) = id_and_name(&d)?;
+        Ok(Sound { id, name, level: v.GetMasterVolumeLevelScalar()?, muted: v.GetMute()?.as_bool() })
     }
+}
+
+fn id_and_name(d: &IMMDevice) -> windows::core::Result<(String, String)> {
+    // SAFETY: the id is copied and freed.
+    unsafe {
+        let p = d.GetId()?;
+        let id = p.to_string().unwrap_or_default();
+        CoTaskMemFree(Some(p.0 as *const _));
+        Ok((id, d.OpenPropertyStore(STGM_READ)?.GetValue(&PKEY_Device_FriendlyName)?.to_string()))
+    }
+}
+fn devices(i: usize) -> windows::core::Result<Vec<(String, String)>> {
+    // SAFETY: as above.
+    unsafe {
+        let all: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
+        let v = all.EnumAudioEndpoints(if i == 0 { eRender } else { eCapture }, DEVICE_STATE_ACTIVE)?;
+        (0..v.GetCount()?).map(|n| id_and_name(&v.Item(n)?)).collect()
+    }
+}
+/// Windows has no documented way to choose the default device; this is what
+/// every sound switcher uses. Only the last function used is described.
+#[windows::core::interface("f8679f50-850a-41cf-9c72-430f290290c8")]
+unsafe trait IPolicyConfig: windows::core::IUnknown {
+    unsafe fn a(&self) -> windows::core::HRESULT;
+    unsafe fn b(&self) -> windows::core::HRESULT;
+    unsafe fn c(&self) -> windows::core::HRESULT;
+    unsafe fn d(&self) -> windows::core::HRESULT;
+    unsafe fn e(&self) -> windows::core::HRESULT;
+    unsafe fn f(&self) -> windows::core::HRESULT;
+    unsafe fn g(&self) -> windows::core::HRESULT;
+    unsafe fn h(&self) -> windows::core::HRESULT;
+    unsafe fn i(&self) -> windows::core::HRESULT;
+    unsafe fn j(&self) -> windows::core::HRESULT;
+    unsafe fn set_default_endpoint(&self, id: PCWSTR, role: ERole) -> windows::core::HRESULT;
+}
+fn use_device(id: &str) -> windows::core::Result<()> {
+    let id = wide(id);
+    // SAFETY: the string outlives the calls.
+    unsafe {
+        let p: IPolicyConfig = CoCreateInstance(&GUID::from_u128(0x870af99c_171d_4f9e_af0d_e63df40c2bc9), None, CLSCTX_ALL)?;
+        for role in [eConsole, eMultimedia, eCommunications] {
+            p.set_default_endpoint(PCWSTR(id.as_ptr()), role).ok()?;
+        }
+    }
+    Ok(())
+}
+/// Calls `f` for every program that has a volume of its own. Process 0: Windows' sounds.
+fn app_sounds(mut f: impl FnMut(u32, &ISimpleAudioVolume) -> windows::core::Result<()>) -> windows::core::Result<()> {
+    // SAFETY: as above.
+    unsafe {
+        let m: IAudioSessionManager2 = endpoint(0)?.0.Activate(CLSCTX_ALL, None)?;
+        let all = m.GetSessionEnumerator()?;
+        for i in 0..all.GetCount()? {
+            let s: IAudioSessionControl2 = all.GetSession(i)?.cast()?;
+            if s.GetState()? != AudioSessionStateExpired {
+                let pid = if s.IsSystemSoundsSession() == S_OK { 0 } else { s.GetProcessId().unwrap_or(0) };
+                f(pid, &s.cast()?)?;
+            }
+        }
+    }
+    Ok(())
+}
+impl Worker {
+    fn apps(&mut self) -> windows::core::Result<Vec<AppSound>> {
+        let mut v: Vec<AppSound> = vec![];
+        app_sounds(|pid, s| {
+            // SAFETY: plain calls.
+            let (level, muted) = unsafe { (s.GetMasterVolume()?, s.GetMute()?.as_bool()) };
+            if !v.iter().any(|a| a.pid == pid) {
+                let name = self.names.entry(pid).or_insert_with(|| program_name(pid)).clone();
+                v.push(AppSound { pid, name, level, muted });
+            }
+            Ok(())
+        })?;
+        self.names.retain(|p, _| v.iter().any(|a| a.pid == *p));
+        v.sort_by_key(|a| (a.pid == 0, a.name.to_lowercase(), a.pid));
+        Ok(v)
+    }
+}
+fn program_name(pid: u32) -> String {
+    use windows::Win32::System::Threading::*;
+    if pid == 0 {
+        return "Windows sounds".into();
+    }
+    let mut buf = [0u16; 1024];
+    let mut n = buf.len() as u32;
+    // SAFETY: the buffer is as long as stated.
+    let path = unsafe {
+        OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).map(Owned)
+            .and_then(|h| QueryFullProcessImageNameW(h.0, PROCESS_NAME_WIN32, windows::core::PWSTR(buf.as_mut_ptr()), &mut n))
+            .map(|_| std::path::PathBuf::from(from_wide(&buf)))
+    };
+    let Ok(path) = path else { return format!("Process {pid}") };
+    crate::tasks::procs::description(&path).unwrap_or_else(|| path.file_stem().unwrap_or_default().to_string_lossy().into_owned())
 }
 
 // ---- Screen ----
 
-/// The part of WMI that has the brightness of a laptop's own screen.
-fn connect() -> windows::core::Result<IWbemServices> {
-    // SAFETY: COM is initialised on the worker thread.
-    unsafe {
-        let l: IWbemLocator = CoCreateInstance(&WbemLocator, None, CLSCTX_INPROC_SERVER)?;
-        let none = BSTR::new();
-        let s = l.ConnectServer(&BSTR::from(r"ROOT\WMI"), &none, &none, &none, 0, &none, None)?;
-        // 10, 0: Windows sign-in, no separate authorization.
-        CoSetProxyBlanket(&s, 10, 0, PCWSTR::null(), RPC_C_AUTHN_LEVEL_CALL, RPC_C_IMP_LEVEL_IMPERSONATE, None, EOAC_NONE)?;
-        Ok(s)
-    }
-}
 impl Worker {
-    fn first(&mut self, class: &str) -> windows::core::Result<(IWbemServices, IWbemClassObject)> {
-        let s = match &self.wmi {
-            Some(s) => s.clone(),
-            None => self.wmi.insert(connect()?).clone(),
-        };
-        let query = BSTR::from(format!("SELECT * FROM {class} WHERE Active = TRUE"));
-        let (mut found, mut n) = ([None], 0);
-        // SAFETY: the results are live locals.
-        let r = unsafe {
-            s.ExecQuery(&BSTR::from("WQL"), &query, WBEM_FLAG_FORWARD_ONLY | WBEM_FLAG_RETURN_IMMEDIATELY, None)
-                .and_then(|e| e.Next(5000, &mut found, &mut n).ok())
-        };
+    /// The part of WMI that has the brightness of a laptop's own screen.
+    fn wmi(&mut self) -> windows::core::Result<Wmi> {
+        if self.wmi.is_none() {
+            self.wmi = Some(Wmi::open(r"ROOT\WMI")?);
+        }
+        Ok(self.wmi.clone().unwrap())
+    }
+    fn brightness(&mut self) -> Option<u8> {
+        let r = self.wmi().ok()?.query("WmiMonitorBrightness WHERE Active = TRUE", ["CurrentBrightness"]);
         if r.is_err() {
             self.wmi = None; // connect again next time
         }
-        r?;
-        let [o] = found;
-        Ok((s, o.ok_or_else(|| windows::core::Error::new(E_FAIL, "This screen's brightness can't be set from Windows"))?))
-    }
-    fn brightness(&mut self) -> Option<u8> {
-        let o = self.first("WmiMonitorBrightness").ok()?.1;
-        let mut v = VARIANT::default();
-        // SAFETY: writes to a live local.
-        unsafe { o.Get(w!("CurrentBrightness"), 0, &mut v, None, None) }.ok()?;
-        u16::try_from(&v).ok().map(|v| v.min(100) as u8)
+        r.ok()?.first()?[0].parse::<u8>().ok().map(|v| v.min(100))
     }
     fn set_brightness(&mut self, v: u8) -> windows::core::Result<()> {
-        const CLASS: &str = "WmiMonitorBrightnessMethods";
-        let (s, o) = self.first(CLASS)?;
-        // SAFETY: every out value is a live local.
-        unsafe {
-            let mut path = VARIANT::default();
-            o.Get(w!("__PATH"), 0, &mut path, None, None)?;
-            let (mut class, mut input) = (None, None);
-            s.GetObject(&BSTR::from(CLASS), WBEM_GENERIC_FLAG_TYPE(0), None, Some(&mut class), None)?;
-            class.ok_or(E_FAIL)?.GetMethod(w!("WmiSetBrightness"), 0, &mut input, std::ptr::null_mut())?;
-            let args = input.ok_or(E_FAIL)?.SpawnInstance(0)?;
-            args.Put(w!("Timeout"), 0, &VARIANT::from(0i32), 0)?;
-            args.Put(w!("Brightness"), 0, &VARIANT::from(v.min(100)), 0)?;
-            s.ExecMethod(&BSTR::try_from(&path)?, &BSTR::from("WmiSetBrightness"), WBEM_GENERIC_FLAG_TYPE(0), None, &args, None, None)
+        let w = self.wmi()?;
+        for [path] in w.query("WmiMonitorBrightnessMethods WHERE Active = TRUE", ["__PATH"])? {
+            w.call(&path, "WmiSetBrightness", &[("Timeout", Arg::Number(0)), ("Brightness", Arg::Byte(v.min(100)))])?;
         }
+        Ok(())
     }
 }
 
@@ -590,7 +687,7 @@ fn spi_set(what: SYSTEM_PARAMETERS_INFO_ACTION, n: u32, p: usize) -> Res {
     Ok(())
 }
 /// Tells every window that a setting changed.
-fn tell(area: PCWSTR) {
+pub fn tell(area: PCWSTR) {
     let area = area.0 as isize;
     // On its own thread: each window is waited for, if only briefly.
     std::thread::spawn(move || {

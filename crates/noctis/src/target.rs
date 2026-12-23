@@ -12,12 +12,14 @@ pub enum Target {
     Select(PathBuf),
     Tasks,
     Control,
-    /// Control Panel, Recycle Bin…: places only File Explorer can show.
+    Bin,
+    /// Network, libraries…: places only File Explorer can show.
     Explorer(String),
 }
 
 const THIS_PC: &str = "::{20d04fe0-3aea-1069-a2d8-08002b30309d}";
 const HOME: &str = "::{f874310e-b6b7-47dc-bc84-b9e6b38f5903}";
+const BIN: &str = "::{645ff040-5081-101b-9f08-00aa002f954e}";
 const QUICK: &str = "::{679f85cb-0220-4080-b29b-5540cc05aab6}";
 
 pub fn parse(args: &[String]) -> Target {
@@ -52,6 +54,9 @@ fn one(arg: &str, select: bool, base: Option<&Path>) -> Target {
     let id = l.strip_prefix("shell:").filter(|r| r.starts_with("::")).unwrap_or(&l);
     if s.is_empty() || [THIS_PC, HOME, QUICK].contains(&id) {
         return Target::Home;
+    }
+    if id == BIN || l == "shell:recyclebinfolder" {
+        return Target::Bin;
     }
     if l.starts_with("::") || l.starts_with("shell:") {
         return Target::Explorer(if l.starts_with("::") { format!("shell:{s}") } else { s.into() });
@@ -164,6 +169,9 @@ mod tests {
         assert_eq!(p(&["::{26EE0668-A00A-44D7-9371-BEB064C98683}"]),
             Target::Explorer("shell:::{26EE0668-A00A-44D7-9371-BEB064C98683}".into()));
         assert_eq!(p(&[r"\\server\share\x"]), Target::Dir(r"\\server\share\x".into()));
+        for b in ["::{645FF040-5081-101B-9F08-00AA002F954E}", "shell:::{645FF040-5081-101B-9F08-00AA002F954E}", "shell:RecycleBinFolder"] {
+            assert_eq!(p(&[b]), Target::Bin);
+        }
         assert_eq!(p(&["--taskmgr"]), Target::Tasks);
         assert_eq!(p(&["--control"]), Target::Control);
     }

@@ -36,10 +36,6 @@ impl Entry {
         words.extend(split(keys));
         Self { name: name.into(), group: group.into(), glyph, icon, open, words, name_words }
     }
-    /// One of the many small jobs, not a whole Control Panel item.
-    pub fn is_task(&self) -> bool {
-        matches!(self.open, Open::Item(_)) && self.group != "Control Panel"
-    }
     /// How well it fits, lower is better; `None` when a word is missing.
     fn rank(&self, query: &[String]) -> Option<usize> {
         query.iter().map(|q| self.words.iter().position(|w| w.starts_with(q.as_str()))).sum::<Option<usize>>()

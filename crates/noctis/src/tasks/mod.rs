@@ -20,7 +20,7 @@ use system::*;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 #[repr(u8)]
-enum Page {
+pub enum Page {
     Processes,
     Performance,
     Startup,
@@ -149,11 +149,23 @@ impl Tasks {
         });
     }
 
-    /// The two little graphs in the sidebar.
+    pub fn show(&mut self, page: Page) {
+        self.page = page;
+        self.filter.clear();
+        self.sort = if page == Page::Processes { (1, true) } else { (0, false) };
+        self.shared.page.store(page as u8, Relaxed);
+        self.wake();
+    }
+
+    /// The little graphs in the sidebar.
     pub fn glance(&self, ui: &Ui, r: Rect) {
         let p = self.shared.data.lock().unwrap().perf.clone();
-        let h = r.height() / 2.0;
-        for (i, (name, hist)) in [("CPU", &p.cpu), ("Memory", &p.memory)].into_iter().enumerate() {
+        let mut all = vec![("CPU", &p.cpu), ("Memory", &p.memory)];
+        if !p.gpu.is_empty() {
+            all.push(("GPU", &p.gpu));
+        }
+        let h = r.height() / all.len() as f32;
+        for (i, (name, hist)) in all.into_iter().enumerate() {
             let row = Rect::from_min_size(r.min + vec2(0.0, i as f32 * h), vec2(r.width(), h)).shrink2(vec2(0.0, 3.0));
             let g = Rect::from_min_max(row.min + vec2(row.width() * 0.48, 0.0), row.max);
             let v = hist.back().copied().unwrap_or(0.0);
@@ -173,11 +185,7 @@ impl Tasks {
             for (page, ic, name) in PAGES {
                 let narrow = ui.max_rect().width() < 900.0;
                 if pill(ui, self.page == page, ic, name, narrow).clicked() {
-                    self.page = page;
-                    self.filter.clear();
-                    self.sort = if page == Page::Processes { (1, true) } else { (0, false) };
-                    self.shared.page.store(page as u8, Relaxed);
-                    self.wake();
+                    self.show(page);
                 }
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {

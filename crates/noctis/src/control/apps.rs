@@ -10,7 +10,13 @@ use winreg::{RegKey, enums::*};
 #[derive(Clone, Debug, PartialEq)]
 pub enum How {
     /// The commands the program registered.
-    Classic { uninstall: String, modify: Option<String>, all_users: bool },
+    Classic {
+        uninstall: String,
+        /// One that asks nothing and shows no window, if there is one.
+        quiet: Option<String>,
+        modify: Option<String>,
+        all_users: bool,
+    },
     /// Its full package name.
     Store(String),
 }
@@ -33,6 +39,10 @@ impl App {
             How::Classic { uninstall, .. } => uninstall,
             How::Store(n) => n,
         }
+    }
+    /// Can be removed without another window.
+    pub fn is_quiet(&self) -> bool {
+        !matches!(self.how, How::Classic { quiet: None, .. })
     }
     pub fn modify(&self) -> Option<&str> {
         match &self.how {
@@ -76,6 +86,7 @@ fn classic() -> Vec<App> {
                 icon: text("DisplayIcon").map(|i| icon(&i)),
                 folder: text("InstallLocation").map(|f| PathBuf::from(f.trim_matches('"'))),
                 how: How::Classic {
+                    quiet: text("QuietUninstallString").or_else(|| quiet_msi(&uninstall)),
                     uninstall: remove_command(&uninstall),
                     modify: text("ModifyPath").filter(|_| number("NoModify") == 0),
                     all_users: hive == HKEY_LOCAL_MACHINE,
@@ -110,6 +121,13 @@ fn remove_command(s: &str) -> String {
     }
 }
 
+/// Windows Installer can always do it without a window.
+fn quiet_msi(s: &str) -> Option<String> {
+    let id = s.split_once('{')?.1.split_once('}')?.0;
+    let ok = s.to_lowercase().contains("msiexec") && id.len() == 36 && id.chars().all(|c| c.is_ascii_hexdigit() || c == '-');
+    ok.then(|| format!("msiexec.exe /X{{{id}}} /qn /norestart"))
+}
+
 fn store() -> windows::core::Result<Vec<App>> {
     let mut out = vec![];
     for p in PackageManager::new()?.FindPackagesByUserSecurityIdWithPackageTypes(&HSTRING::new(), PackageTypes::Main)? {
@@ -138,9 +156,20 @@ fn store() -> windows::core::Result<Vec<App>> {
     Ok(out)
 }
 
-/// Starts the program's own uninstaller, or removes the Store app. Slow.
+/// Removes it in the background, or starts its own uninstaller when that is the
+/// only way. Slow.
 pub fn uninstall(a: &App) -> Result<Option<String>, String> {
     match &a.how {
+        How::Classic { quiet: Some(q), all_users, .. } => {
+            let (file, args) = win::split_command(q);
+            match win::run_and_wait(if *all_users { "runas" } else { "" }, file, &args)? {
+                None => Ok(None),
+                // 1605: it was gone already.
+                Some(0 | 1605) => Ok(Some(format!("{} was removed", a.name))),
+                Some(1641 | 3010) => Ok(Some(format!("{} was removed. Restart to finish", a.name))),
+                Some(n) => Err(format!("Its uninstaller ended with number {n}")),
+            }
+        }
         How::Classic { uninstall, .. } => run(uninstall).map(|_| None),
         How::Store(name) => {
             let r = PackageManager::new()
@@ -173,6 +202,9 @@ mod tests {
         assert_eq!(icon(r"C:\a, b\x.exe"), PathBuf::from(r"C:\a, b\x.exe"));
         assert_eq!(remove_command("MsiExec.exe /I{4D15}"), "MsiExec.exe /X{4D15}");
         assert_eq!(remove_command("msiexec.exe /I {4D15}"), "msiexec.exe /X {4D15}");
+        assert_eq!(quiet_msi("MsiExec.exe /I{4D156C5F-BDDD-4835-A0F3-0D00D8812074}").unwrap(), "msiexec.exe /X{4D156C5F-BDDD-4835-A0F3-0D00D8812074} /qn /norestart");
+        assert_eq!(quiet_msi(r"C:\x\un.exe {4D156C5F-BDDD-4835-A0F3-0D00D8812074}"), None);
+        assert_eq!(quiet_msi("msiexec /X{no}"), None);
         assert_eq!(remove_command(r"C:\x\un.exe /install"), r"C:\x\un.exe /install");
     }
 
@@ -182,7 +214,8 @@ mod tests {
         let t = std::time::Instant::now();
         let v = list();
         let from_store = v.iter().filter(|a| matches!(a.how, How::Store(_))).count();
-        println!("{} apps, {from_store} from the Store, {:?}", v.len(), t.elapsed());
+        let quiet = v.iter().filter(|a| a.is_quiet()).count();
+        println!("{} apps, {from_store} from the Store, {quiet} without a window, {:?}", v.len(), t.elapsed());
         for a in &v {
             assert!(!a.name.is_empty() && !a.id().is_empty());
         }

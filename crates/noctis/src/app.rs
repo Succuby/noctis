@@ -1,5 +1,6 @@
 //! The window: tabs, sidebar, toolbar, and carrying out what panes ask for.
 
+use crate::bin::Bin;
 use crate::control::Control;
 use crate::fileops::{self, Op, Outcome};
 use crate::folder::*;
@@ -41,6 +42,7 @@ enum Kind {
     Folder { panes: Vec<Pane>, active: usize },
     Tasks,
     Control,
+    Bin,
     Settings,
 }
 
@@ -61,6 +63,7 @@ pub struct App {
     preview: Preview,
     tasks: Tasks,
     control: Control,
+    bin: Bin,
     drives: Vec<win::Drive>,
     drives_at: Instant,
     drives_busy: bool,
@@ -99,6 +102,7 @@ impl App {
             preview: Default::default(),
             tasks: Tasks::new(ctx),
             control: Control::new(ctx),
+            bin: Bin::new(),
             drives: vec![],
             drives_at: Instant::now(),
             drives_busy: false,
@@ -178,6 +182,7 @@ impl App {
             Target::Home => self.new_tab(ctx, Loc::Home),
             Target::Tasks => self.only(Kind::Tasks),
             Target::Control => self.only(Kind::Control),
+            Target::Bin => self.only(Kind::Bin),
             Target::Dir(d) => self.new_tab(ctx, Loc::Dir(d)),
             Target::Select(f) => {
                 let dir = f.parent().map_or(Loc::Home, |p| Loc::Dir(p.to_owned()));
@@ -420,7 +425,13 @@ impl App {
             }
             Act::Run(op) => self.run_op(ctx, op),
             Act::Tasks => self.only(Kind::Tasks),
+            Act::TaskPage(p) => {
+                self.only(Kind::Tasks);
+                self.tasks.show(p);
+            }
+            Act::Wallpaper(p) => win::set_wallpaper(&p)?,
             Act::Control => self.only(Kind::Control),
+            Act::Bin => self.only(Kind::Bin),
             Act::Settings => self.only(Kind::Settings),
             Act::Search => self.focus_search = true,
             Act::Explorer(p) => {
@@ -604,6 +615,7 @@ impl App {
                     }
                     Kind::Tasks => ('\u{E9D9}', "Task Manager".into(), None),
                     Kind::Control => ('\u{E9E9}', "Control Panel".into(), None),
+                    Kind::Bin => ('\u{E74D}', "Recycle Bin".into(), None),
                     Kind::Settings => ('\u{E713}', "Noctis settings".into(), None),
                 };
                 let (r, _) = ui.allocate_exact_size(vec2(w, 32.0), Sense::hover());
@@ -662,6 +674,7 @@ impl App {
         let here = self.pane().map(|p| p.loc.clone());
         let on_tasks = matches!(self.tabs[self.active].kind, Kind::Tasks);
         let on_control = matches!(self.tabs[self.active].kind, Kind::Control);
+        let on_bin = matches!(self.tabs[self.active].kind, Kind::Bin);
         let on_settings = matches!(self.tabs[self.active].kind, Kind::Settings);
         let row = |ui: &mut Ui, ic: char, label: &str, on: bool| {
             let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 30.0), Sense::click());
@@ -683,7 +696,7 @@ impl App {
                 ui.label(bold(t).size(11.5).color(MUTED));
             });
         };
-        let bottom = 210.0;
+        let bottom = 240.0;
         ScrollArea::vertical().id_salt("side").max_height(ui.available_height() - bottom).auto_shrink(false).show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 2.0;
             if row(ui, '\u{E80F}', "Home", here == Some(Loc::Home)).clicked() {
@@ -709,11 +722,8 @@ impl App {
                     }
                 });
             }
-            let r = row(ui, '\u{E74D}', "Recycle Bin", false);
-            if r.clicked()
-                && let Err(e) = target::to_explorer("shell:RecycleBinFolder")
-            {
-                self.toasts.push(Toast { text: e, bad: true, until: Instant::now() + Duration::from_secs(8) });
+            if row(ui, '\u{E74D}', "Recycle Bin", on_bin).clicked() {
+                acts.push(Act::Bin);
             }
             head(ui, "DRIVES");
             for d in &self.drives {
@@ -736,7 +746,7 @@ impl App {
         });
         // The PC at a glance, always there.
         ui.add_space(4.0);
-        let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 124.0), Sense::click());
+        let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 154.0), Sense::click());
         ui.painter().rect(r, 8, if on_tasks { SELECT_SOFT } else if resp.hovered() { CARD_HOVER } else { CARD }, Stroke::new(1.0, LINE), StrokeKind::Inside);
         ui.painter().text(r.min + vec2(19.0, 18.0), Align2::CENTER_CENTER, '\u{E9D9}', FontId::new(15.0, icon_family()), ACCENT);
         ui.painter().text(r.min + vec2(37.0, 18.0), Align2::LEFT_CENTER, "Task Manager", FontId::new(13.5, bold_family()), TEXT);
@@ -1112,7 +1122,7 @@ impl App {
 
 /// Exactly this combination, and only when it goes down: Alt+F4 is not F4, and a
 /// held Ctrl+V pastes once.
-fn pressed(ctx: &Context, m: Modifiers, k: Key) -> bool {
+pub fn pressed(ctx: &Context, m: Modifiers, k: Key) -> bool {
     ctx.input_mut(|i| {
         let mut hit = false;
         i.events.retain(|e| match e {
@@ -1254,6 +1264,11 @@ impl eframe::App for App {
                 let (control, icons) = (&mut self.control, &mut self.icons);
                 CentralPanel::default().frame(Frame::new().fill(BG).inner_margin(Margin::symmetric(14, 8))).show(ui, |ui| control.ui(ui, icons, focus, &mut acts));
             }
+            Kind::Bin => {
+                let focus = std::mem::take(&mut self.focus_search);
+                let (bin, icons) = (&mut self.bin, &mut self.icons);
+                CentralPanel::default().frame(Frame::new().fill(BG).inner_margin(Margin::symmetric(14, 8))).show(ui, |ui| bin.ui(ui, icons, focus));
+            }
             Kind::Settings => {
                 CentralPanel::default().frame(Frame::new().fill(BG)).show(ui, |ui| self.settings_page(ui));
             }
@@ -1262,6 +1277,13 @@ impl eframe::App for App {
         self.tasks.set_open(on_tasks);
         let on_control = matches!(self.tabs[self.active].kind, Kind::Control);
         self.control.set_open(on_control);
+        for t in self.bin.messages() {
+            // Ctrl+Z must not take back something older instead.
+            if !t.1 {
+                self.can_undo("Recycle Bin", None);
+            }
+            self.toast(t.0, t.1);
+        }
         for t in self.control.messages() {
             self.toast(t.0, t.1);
         }

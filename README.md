@@ -11,24 +11,31 @@ from scratch and contains none of Arke's code.
 **Files**
 - Tabs, two panes side by side, details and thumbnail views
 - Copy, move, rename, delete and undo, using Windows' own file operations
+- The Recycle Bin as a page of its own: search, restore, delete, empty
 - Preview of pictures and text, ZIP compress and extract
 - Search in a folder or the whole PC: words, `*.ext`, `ext:jpg,png`, `size:>10mb`, `size:<1gb`
 - Windows' own right-click menu, under "More options"
 
 **Task manager** (Ctrl+Shift+M)
 - Processes: end, end tree, suspend, priority, efficiency mode, processor cores
-- Performance: CPU per core, memory, disks, GPUs, network
+- Performance: CPU per core, memory, disks, GPUs, network. CPU, memory and GPU always show in the sidebar
 - Startup programs, services, network connections, signed-in users
 - Shortcuts to Windows' admin tools, and power options
 - "Restart as administrator" for what needs it, such as services
 
 **Control Panel** (Ctrl+Shift+P, or `noctis.exe --control`)
-- Live controls: volume, microphone, brightness, resolution, Wi-Fi, Bluetooth,
-  power mode, sleep times, dark mode, taskbar, mouse, keyboard
+- Live controls: volume, volume of each program, speakers and microphone to use,
+  brightness, resolution, Wi-Fi, Bluetooth, power mode, sleep times, dark mode,
+  taskbar, mouse, keyboard, notifications
 - A new screen mode goes back by itself after 15 seconds unless you keep it
-- Installed programs and Store apps in one list: uninstall, change, open folder
-- One search over the pages of Windows Settings, the Control Panel and its
-  tasks, and the admin tools. These open in Windows' own windows.
+- Pages of its own, with nothing opening in another window: system, network, Wi-Fi,
+  devices, printers, disks, Windows Update, security, privacy, accounts, scheduled
+  tasks, events, environment variables, Windows features
+- Installed programs and Store apps in one list. Most are removed in the
+  background; some only come with their own uninstaller window
+- What needs administrator rights asks for them through Windows' usual question,
+  for that one change
+- One search over all of it. What only Windows has is offered separately
 
 ## Install
 
@@ -78,8 +85,9 @@ Noctis" option covers that with a small helper.
 
 - Startup entries of Microsoft Store apps are not listed.
 - Brightness works for a laptop's own screen, not for external monitors.
-- Night light, widgets and the default apps can only be changed in Windows' own
-  pages; Noctis links to them.
+- Night light, default apps, pairing Bluetooth devices, passwords and new accounts
+  can only be managed in Windows' own windows. The search offers to open them.
+- Defender's real-time protection can only be switched in Windows Security.
 - If the Recycle Bin is switched off for a drive, deleting is permanent. Noctis
   says so and asks first.
 

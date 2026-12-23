@@ -451,19 +451,7 @@ pub fn command_line(id: (u32, i64)) -> Option<String> {
 
 /// Lets an elevated Noctis reach other accounts' processes, as Task Manager does.
 pub fn enable_debug_privilege() {
-    // SAFETY: the token is closed by `Owned`; the struct is fully set.
-    unsafe {
-        let mut t = HANDLE::default();
-        if OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, &mut t).is_err() {
-            return;
-        }
-        let t = Owned(t);
-        let mut p = TOKEN_PRIVILEGES { PrivilegeCount: 1, ..Default::default() };
-        p.Privileges[0].Attributes = SE_PRIVILEGE_ENABLED;
-        if LookupPrivilegeValueW(None, w!("SeDebugPrivilege"), &mut p.Privileges[0].Luid).is_ok() {
-            let _ = AdjustTokenPrivileges(t.0, false, Some(&p), 0, None, None);
-        }
-    }
+    crate::win::enable_privilege(w!("SeDebugPrivilege"));
 }
 
 #[cfg(test)]

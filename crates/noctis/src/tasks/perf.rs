@@ -50,6 +50,8 @@ pub struct Perf {
     pub disks: Vec<Device>,
     pub nets: Vec<Device>,
     pub gpus: Vec<Device>,
+    /// The busiest of them.
+    pub gpu: History,
 }
 
 #[repr(C)]
@@ -70,15 +72,21 @@ struct Pdh {
     disk_write: PDH_HCOUNTER,
     net_in: PDH_HCOUNTER,
     net_out: PDH_HCOUNTER,
-    gpu: PDH_HCOUNTER,
-    gpu_mem: PDH_HCOUNTER,
     speed: PDH_HCOUNTER,
+}
+
+/// On its own, because it is measured all the time.
+struct Gpu {
+    query: PDH_HQUERY,
+    busy: PDH_HCOUNTER,
+    memory: PDH_HCOUNTER,
 }
 
 pub struct Sampler {
     pub perf: Perf,
     cores: Vec<CoreTimes>,
     pdh: Option<Pdh>,
+    gpu: Option<Gpu>,
     pub gpu_by_pid: HashMap<u32, f32>,
 }
 
@@ -91,7 +99,7 @@ impl Default for Sampler {
             perf.cpu_name = k.get_value::<String, _>("ProcessorNameString").unwrap_or_default().trim().to_owned();
             perf.base_mhz = k.get_value("~MHz").unwrap_or(0);
         }
-        Self { perf, cores: vec![], pdh: None, gpu_by_pid: HashMap::new() }
+        Self { perf, cores: vec![], pdh: None, gpu: None, gpu_by_pid: HashMap::new() }
     }
 }
 
@@ -119,8 +127,9 @@ fn physical_cores() -> usize {
 }
 
 impl Sampler {
-    /// Cheap enough to run all the time: total CPU and memory.
+    /// Cheap enough to run all the time: total CPU, memory and GPU.
     pub fn light(&mut self) {
+        self.gpu();
         let p = &mut self.perf;
         if let Some(buf) = query_system(8) {
             let n = buf.len() * 8 / size_of::<CoreTimes>();
@@ -146,6 +155,60 @@ impl Sampler {
             p.total = m.ullTotalPhys;
             p.used = m.ullTotalPhys - m.ullAvailPhys;
             push(&mut p.memory, p.used as f32 / p.total.max(1) as f32 * 100.0);
+        }
+    }
+
+    fn gpu(&mut self) {
+        // SAFETY: out-pointers to live locals; the query lives as long as we do.
+        unsafe {
+            if self.gpu.is_none() {
+                let mut query = PDH_HQUERY::default();
+                if PdhOpenQueryW(None, 0, &mut query) != 0 {
+                    return;
+                }
+                self.gpu = Some(Gpu {
+                    query,
+                    busy: counter(query, r"\GPU Engine(*)\Utilization Percentage"),
+                    memory: counter(query, r"\GPU Adapter Memory(*)\Dedicated Usage"),
+                });
+            }
+        }
+        let Some(h) = &self.gpu else { return };
+        // SAFETY: as above.
+        unsafe { PdhCollectQueryData(h.query) };
+        // "pid_1234_luid_0x0_0xABCD_phys_0_eng_0_engtype_3D": a GPU is as busy as
+        // its busiest engine, and so is a process.
+        let mut engines: HashMap<(String, String), f64> = HashMap::new();
+        let mut per: HashMap<(u32, String, String), f64> = HashMap::new();
+        for (name, v) in values(h.busy) {
+            let Some((pid, rest)) = name.strip_prefix("pid_").and_then(|r| r.split_once("_luid_")) else { continue };
+            let Some((luid, eng)) = rest.split_once("_phys_") else { continue };
+            *engines.entry((luid.into(), eng.into())).or_default() += v;
+            if let Ok(pid) = pid.parse() {
+                *per.entry((pid, luid.into(), eng.into())).or_default() += v;
+            }
+        }
+        self.gpu_by_pid.clear();
+        for ((pid, ..), v) in per {
+            let e = self.gpu_by_pid.entry(pid).or_default();
+            *e = e.max(v.min(100.0) as f32);
+        }
+        let mut busy: HashMap<String, f64> = HashMap::new();
+        for ((luid, _), v) in engines {
+            let e = busy.entry(luid).or_default();
+            *e = e.max(v);
+        }
+        let mem: Vec<(String, f64)> = values(h.memory)
+            .into_iter()
+            .filter_map(|(n, v)| Some((n.strip_prefix("luid_")?.split_once("_phys_")?.0.to_owned(), v)))
+            // Adapters without an engine in use are software ones.
+            .filter(|(n, _)| busy.contains_key(n))
+            .collect();
+                let p = &mut self.perf;
+        join(&mut p.gpus, Some(busy.into_iter().collect()), mem, vec![]);
+        if !p.gpus.is_empty() {
+            let most = p.gpus.iter().filter_map(|g| g.busy.back()).fold(0.0f32, |a, b| a.max(*b));
+            push(&mut p.gpu, most);
         }
     }
 
@@ -175,21 +238,6 @@ impl Sampler {
         if let Some((_, v)) = values(h.speed).into_iter().find(|v| v.0 == "_Total") {
             p.mhz = (p.base_mhz as f64 * v / 100.0) as f32;
         }
-        let join = |list: &mut Vec<Device>, busy: Option<Vec<(String, f64)>>, a: Vec<(String, f64)>, b: Vec<(String, f64)>| {
-            list.retain(|d| a.iter().any(|x| x.0 == d.name));
-            let b: HashMap<_, _> = b.into_iter().collect();
-            let busy: HashMap<_, _> = busy.unwrap_or_default().into_iter().collect();
-            for (name, v) in a {
-                let at = list.iter().position(|d| d.name == name).unwrap_or_else(|| {
-                    list.push(Device { name: name.clone(), ..Default::default() });
-                    list.len() - 1
-                });
-                let d = &mut list[at];
-                push(&mut d.a, v as f32);
-                push(&mut d.b, b.get(&name).copied().unwrap_or(0.0) as f32);
-                push(&mut d.busy, busy.get(&name).copied().unwrap_or(0.0).min(100.0) as f32);
-            }
-        };
         let real = |v: Vec<(String, f64)>| v.into_iter().filter(|x| x.0 != "_Total").collect::<Vec<_>>();
         join(&mut p.disks, Some(real(values(h.disk_busy))), real(values(h.disk_read)), real(values(h.disk_write)));
         p.disks.sort_by(|a, b| a.name.cmp(&b.name));
@@ -198,36 +246,6 @@ impl Sampler {
             v.into_iter().filter(|x| !skip.iter().any(|s| x.0.to_lowercase().contains(s))).collect::<Vec<_>>()
         };
         join(&mut p.nets, None, nets(values(h.net_in)), nets(values(h.net_out)));
-
-        // "pid_1234_luid_0x0_0xABCD_phys_0_eng_0_engtype_3D": a GPU is as busy as
-        // its busiest engine, and so is a process.
-        let mut engines: HashMap<(String, String), f64> = HashMap::new();
-        let mut per: HashMap<(u32, String, String), f64> = HashMap::new();
-        for (name, v) in values(h.gpu) {
-            let Some((pid, rest)) = name.strip_prefix("pid_").and_then(|r| r.split_once("_luid_")) else { continue };
-            let Some((luid, eng)) = rest.split_once("_phys_") else { continue };
-            *engines.entry((luid.into(), eng.into())).or_default() += v;
-            if let Ok(pid) = pid.parse() {
-                *per.entry((pid, luid.into(), eng.into())).or_default() += v;
-            }
-        }
-        self.gpu_by_pid.clear();
-        for ((pid, ..), v) in per {
-            let e = self.gpu_by_pid.entry(pid).or_default();
-            *e = e.max(v.min(100.0) as f32);
-        }
-        let mut busy: HashMap<String, f64> = HashMap::new();
-        for ((luid, _), v) in engines {
-            let e = busy.entry(luid).or_default();
-            *e = e.max(v);
-        }
-        let mem: Vec<(String, f64)> = values(h.gpu_mem)
-            .into_iter()
-            .filter_map(|(n, v)| Some((n.strip_prefix("luid_")?.split_once("_phys_")?.0.to_owned(), v)))
-            // Adapters without an engine in use are software ones.
-            .filter(|(n, _)| busy.contains_key(n))
-            .collect();
-        join(&mut p.gpus, Some(busy.into_iter().collect()), mem, vec![]);
     }
 }
 
@@ -240,11 +258,7 @@ impl Pdh {
             if PdhOpenQueryW(None, 0, &mut query) != 0 {
                 return None;
             }
-            let add = |path: &str| {
-                let (w, mut c) = (wide(path), PDH_HCOUNTER::default());
-                PdhAddEnglishCounterW(query, PCWSTR(w.as_ptr()), 0, &mut c);
-                c
-            };
+            let add = |path: &str| counter(query, path);
             let s = Self {
                 query,
                 disk_busy: add(r"\PhysicalDisk(*)\% Disk Time"),
@@ -252,13 +266,35 @@ impl Pdh {
                 disk_write: add(r"\PhysicalDisk(*)\Disk Write Bytes/sec"),
                 net_in: add(r"\Network Interface(*)\Bytes Received/sec"),
                 net_out: add(r"\Network Interface(*)\Bytes Sent/sec"),
-                gpu: add(r"\GPU Engine(*)\Utilization Percentage"),
-                gpu_mem: add(r"\GPU Adapter Memory(*)\Dedicated Usage"),
                 speed: add(r"\Processor Information(*)\% Processor Performance"),
             };
             PdhCollectQueryData(query);
             Some(s)
         }
+    }
+}
+
+fn counter(query: PDH_HQUERY, path: &str) -> PDH_HCOUNTER {
+    let (w, mut c) = (wide(path), PDH_HCOUNTER::default());
+    // SAFETY: live locals; a failed counter stays null and simply has no values.
+    unsafe { PdhAddEnglishCounterW(query, PCWSTR(w.as_ptr()), 0, &mut c) };
+    c
+}
+
+/// Adds a sample to each device and drops those that are gone.
+fn join(list: &mut Vec<Device>, busy: Option<Vec<(String, f64)>>, a: Vec<(String, f64)>, b: Vec<(String, f64)>) {
+    list.retain(|d| a.iter().any(|x| x.0 == d.name));
+    let b: HashMap<_, _> = b.into_iter().collect();
+    let busy: HashMap<_, _> = busy.unwrap_or_default().into_iter().collect();
+    for (name, v) in a {
+        let at = list.iter().position(|d| d.name == name).unwrap_or_else(|| {
+            list.push(Device { name: name.clone(), ..Default::default() });
+            list.len() - 1
+        });
+        let d = &mut list[at];
+        push(&mut d.a, v as f32);
+        push(&mut d.b, b.get(&name).copied().unwrap_or(0.0) as f32);
+        push(&mut d.busy, busy.get(&name).copied().unwrap_or(0.0).min(100.0) as f32);
     }
 }
 
