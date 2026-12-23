@@ -113,3 +113,7 @@ cargo test -p noctis quick::tests -- --ignored --test-threads=1
 | `crates/noctis` | the program |
 | `crates/noctis-shell` | theme and the File Explorer replacement, shared by both |
 | `crates/noctis-setup` | installer and uninstaller |
+
+## License
+
+Copyright 2026 Succuby. Licensed under the [Apache License 2.0](LICENSE).
