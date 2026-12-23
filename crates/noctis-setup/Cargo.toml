@@ -1,0 +1,21 @@
+[package]
+name = "noctis-setup"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+noctis-shell.workspace = true
+eframe.workspace = true
+winreg.workspace = true
+
+[dependencies.windows]
+version = "0.62"
+features = [
+  "Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_Com", "Win32_System_Console",
+  "Win32_System_Diagnostics_ToolHelp", "Win32_System_Threading", "Win32_UI_Shell",
+  "Win32_UI_Shell_Common", "Win32_UI_WindowsAndMessaging",
+]
+
+[build-dependencies]
+winresource.workspace = true

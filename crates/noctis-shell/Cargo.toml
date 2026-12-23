@@ -1,0 +1,13 @@
+[package]
+name = "noctis-shell"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+winreg.workspace = true
+eframe.workspace = true
+
+[dependencies.windows]
+version = "0.62"
+features = ["Win32_Foundation", "Win32_Security", "Win32_System_Threading", "Win32_UI_Shell"]
